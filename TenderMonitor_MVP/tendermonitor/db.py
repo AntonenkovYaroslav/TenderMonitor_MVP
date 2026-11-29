@@ -94,22 +94,25 @@ def init_db():
 
 
 def _backfill_canonical(con):
-    """Проставить canonical_key старым записям и слить накопленные дубли.
+    """Пересчитать canonical_key по текущим правилам и слить накопленные дубли.
 
-    Идемпотентно: ключ вычисляется только для строк с NULL; сливаются только
-    группы, где несколько строк делят один канонический ключ. Сохраняются
-    note, first_seen и заполненные поля; классификация пересчитывается.
+    Идемпотентно: ключ пересчитывается для всех строк (правила дедупликации
+    могут меняться между версиями), пишется только при отличии; сливаются
+    только группы, где несколько строк делят один канонический ключ.
+    Сохраняются note, first_seen и заполненные поля; классификация
+    пересчитывается.
     """
-    rows = con.execute(
-        "SELECT id, source_id, url FROM tenders WHERE canonical_key IS NULL"
-    ).fetchall()
+    rows = con.execute("SELECT id, source_id, url, canonical_key FROM tenders").fetchall()
+    updated = 0
     for row in rows:
         key = canonical_key(row["source_id"], row["url"])
-        con.execute(
-            "UPDATE tenders SET canonical_key=? WHERE id=?", (key, row["id"])
-        )
-    if rows:
-        logging.info("dedup: backfilled canonical_key for %d existing rows", len(rows))
+        if key != row["canonical_key"]:
+            con.execute(
+                "UPDATE tenders SET canonical_key=? WHERE id=?", (key, row["id"])
+            )
+            updated += 1
+    if updated:
+        logging.info("dedup: recomputed canonical_key for %d rows", updated)
 
     from .classifier import classify
 
