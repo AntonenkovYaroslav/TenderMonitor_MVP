@@ -6,14 +6,18 @@
 
 1. ``num:<цифры>`` — нормализованный номер извещения/закупки, извлечённый из
    URL (``regNumber=``, ``purchaseNumber=``, ``noticeNumber=``, ``purchaseId=``,
-   ``noticeId=``, числовой ``searchString=``) или из ``source_id``. Длина не
-   фиксирована: принимаются цифровые строки от 8 до 25 знаков (19-значные
-   номера ЕИС, 20-значные нового формата, более короткие региональные).
-   36-значный ИКЗ номером НЕ считается: это код позиции плана-графика, он
-   длиннее номера извещения и склеивал бы разные закупки одного плана.
-2. ``guid:<uuid>`` — если номера нет, но в URL/source_id есть guid извещения
-   (устойчивый идентификатор документа ЕИС).
-3. ``pair:<source_id>|<нормализованный url>`` — безопасный fallback: запись
+   ``noticeId=``, числовой ``searchString=``, а также цифровой сегмент пути —
+   так номер приходит от агрегаторов и региональных порталов) или из
+   ``source_id``. Длина не фиксирована: принимаются цифровые строки от 8 до
+   25 знаков (19-значные номера ЕИС, 20-значные нового формата, более короткие
+   региональные). 36-значный ИКЗ номером НЕ считается: это код позиции
+   плана-графика, он длиннее номера извещения и склеивал бы разные закупки.
+2. ``ikz:<36 цифр>`` — ИКЗ из ``source_id`` или параметра ``ikz``. Одна и та же
+   закупка приходит с ИКЗ из открытых данных и с другим URL из XML/CSV, поэтому
+   ИКЗ надёжнее пары «source_id + URL».
+3. ``guid:<uuid>`` — если номера и ИКЗ нет, но в URL/source_id есть guid
+   извещения (устойчивый идентификатор документа ЕИС).
+4. ``pair:<source_id>|<нормализованный url>`` — безопасный fallback: запись
    не теряется и не склеивается с другими, даже если номер извлечь не удалось.
 
 Нормализация URL для fallback: нижний регистр схемы/хоста, без ``www.``,
@@ -23,13 +27,14 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 # Параметры URL, в которых ЕИС и агрегаторы передают номер извещения.
 _NUMBER_PARAMS = ("regnumber", "purchasenumber", "noticenumber", "purchaseid", "noticeid")
 # searchString — поисковая строка; номером считается только чисто цифровое значение.
 _SEARCH_PARAM = "searchstring"
 _GUID_PARAMS = ("guid",)
+_IKZ_PARAMS = ("ikz", "ikzcode")
 
 _MIN_NUM_LEN = 8
 _MAX_NUM_LEN = 25
@@ -60,7 +65,12 @@ def _query_params(url: str) -> list[tuple[str, str]]:
 
 
 def number_from_url(url: str) -> str:
-    """Номер извещения из параметров URL; пустая строка, если не найден."""
+    """Номер извещения из URL; пустая строка, если не найден.
+
+    Сначала явные параметры (regNumber и т.п.), затем чисто цифровой
+    searchString, затем цифровой сегмент пути — агрегаторы и региональные
+    порталы кладут номер в путь: ``https://portal.ru/notice/0335...695``.
+    """
     params = {key.lower(): value for key, value in _query_params(url)}
     for key in _NUMBER_PARAMS:
         digits = _digits_only(params.get(key, ""))
@@ -69,6 +79,25 @@ def number_from_url(url: str) -> str:
     search = params.get(_SEARCH_PARAM, "").strip()
     if re.fullmatch(r"\d+", search) and _number_ok(search):
         return search
+    return _number_from_path(url)
+
+
+def _number_from_path(url: str) -> str:
+    """Номер из цифрового сегмента пути URL (с конца пути, самый узкий первый)."""
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return ""
+    for segment in reversed([part for part in path.split("/") if part]):
+        segment = unquote(segment)
+        if re.fullmatch(r"\d+", segment) and _number_ok(segment):
+            return segment
+        # «tender-0335...695.html»: берём только достаточно длинную вставку,
+        # чтобы не принять за номер год, версию страницы или код раздела.
+        runs = [run for run in re.findall(r"\d+", segment)
+                if len(run) >= _EMBEDDED_MIN_LEN and _number_ok(run)]
+        if runs:
+            return max(runs, key=len)
     return ""
 
 
@@ -95,11 +124,46 @@ def guid_from_url(url: str) -> str:
         guid = _normalize_guid(params.get(key, ""))
         if guid:
             return guid
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return ""
+    # Глубокие ссылки вида .../purchase/<id>/<guid>/ — guid проверяем по пути.
+    for segment in reversed([part for part in unquote(path).split("/") if part]):
+        guid = _normalize_guid(segment)
+        if guid:
+            return guid
     return ""
 
 
 def guid_from_source_id(source_id: str) -> str:
     return _normalize_guid(source_id)
+
+
+def ikz_from_source_id(source_id: str) -> str:
+    """ИКЗ (36 цифр) внутри source_id; длинные склейки номеров не берём."""
+    for run in re.findall(r"\d+", source_id or ""):
+        if len(run) == _IKZ_LEN:
+            return run
+    return ""
+
+
+def ikz_from_url(url: str) -> str:
+    """ИКЗ из параметра ikz/ikzCode или из цифрового сегмента пути."""
+    params = {key.lower(): value for key, value in _query_params(url)}
+    for key in _IKZ_PARAMS:
+        ikz = _digits_only(params.get(key, ""))
+        if len(ikz) == _IKZ_LEN:
+            return ikz
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return ""
+    for segment in reversed([part for part in unquote(path).split("/") if part]):
+        digits = _digits_only(segment) if re.fullmatch(r"[\d\s-]+", segment) else ""
+        if len(digits) == _IKZ_LEN:
+            return digits
+    return ""
 
 
 def normalize_url(url: str) -> str:
@@ -125,17 +189,26 @@ def normalize_url(url: str) -> str:
     return urlunsplit((scheme, host, path, query, ""))
 
 
+def _normalize_source_id(value: str) -> str:
+    """Стабильное представление source_id для fallback-ключа."""
+    text = _NUM_SIGN_RE.sub("", (value or "").strip())
+    return re.sub(r"\s+", " ", text).strip().lower()
+
+
 def canonical_key(source_id: str, url: str) -> str:
-    """Канонический ключ записи: num -> guid -> pair (fallback)."""
+    """Канонический ключ записи: num -> ikz -> guid -> pair (fallback)."""
     source_id = (source_id or "").strip()
     url = (url or "").strip()
     number = number_from_url(url) or number_from_source_id(source_id)
     if number:
         return "num:" + number
+    ikz = ikz_from_url(url) or ikz_from_source_id(source_id)
+    if ikz:
+        return "ikz:" + ikz
     guid = guid_from_url(url) or guid_from_source_id(source_id)
     if guid:
         return "guid:" + guid
-    return "pair:" + source_id + "|" + normalize_url(url)
+    return "pair:" + _normalize_source_id(source_id) + "|" + normalize_url(url)
 
 
 def merge_values(existing: dict, incoming: dict, fields) -> dict:
